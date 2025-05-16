@@ -1,0 +1,162 @@
+/////////////////////////////////////////////////////////////////////
+// FOCC_CTA Pseudocode
+/////////////////////////////////////////////////////////////////////
+
+class Transaction {
+    id = 0
+    read_set = Set()
+    write_set = Set()
+    write_values = Map()
+
+    constructor(id) {
+        this.id = id
+    }
+}
+
+class Item {
+    val = 0
+    read_list = Set()
+    lock = Mutex()
+    
+    method lock() {
+        lock.lock()
+    }
+
+    method unlock() {
+        lock.unlock()
+    }
+
+    method get_val() {
+        return val
+    }
+
+    method set_val(new_val) {
+        val = new_val
+    }
+}
+
+// FOCC_CTA Core Algorithm
+class FOCC_CTA {
+    atomic_trans_id = 1
+    
+    method begin_transaction() {
+        id = atomic_trans_id.fetch_and_add(1)
+        return new Transaction(id)
+    }
+    
+    method read(trans, item, locVal) {
+        db[item].lock()
+        locVal = db[item].value
+        
+        db[item].read_list.add(trans)
+        db[item].unlock()
+
+        trans.read_set.add(item)
+    }
+    
+    method write(trans, item, value) {
+        trans.write_set.add(item)
+        trans.write_values[item] = value
+    }
+    
+    method try_commit(trans) {
+        // Phase 1: Lock all accessed items
+        accessed_items = sort(union(trans.read_set, trans.write_set))
+
+        for item in accessed_items {
+            db[item].lock()
+        }
+        
+        // Phase 2: Validate
+        // For every item in the write set, check if the read list of that item contain any transaction other than the current transaction
+        for item in trans.write_set {
+            for reader in db[item].read_list {
+                if reader != trans {
+                    cleanup(trans, accessed_items)
+
+                    return ABORT
+                }
+            }
+        }
+        
+        // Phase 3: Apply writes
+        for item in trans.write_set {
+            db[item].set_val(trans.write_values[item])
+        }
+        
+        cleanup(trans, accessed_items)
+
+        return COMMIT
+    }
+
+    method cleanup(trans, accessed_items) {
+        // Remove itself from the read list of all the items in the read set
+        for item in trans.read_set {
+            db[item].read_list.remove(trans)
+        }
+
+        for item in accessed_items {
+            db[item].unlock()
+        }
+    }
+}
+
+// Transaction Processor Thread
+function transaction_processor(thread_id) {
+    for curTrans in 1 to numTrans {
+        attempts = 0
+        start_time = get_timestamp()
+        
+        do {
+            trans = scheduler.begin_transaction()
+            
+            // Execute operations
+            operation_count = get_random(numItersMax)
+            
+            for i in 1 to operation_count {
+                item = get_random(m)
+                randVal = get_random(consVal)
+                
+                // Read-modify-write
+                scheduler.read(trans, item, locVal)
+
+                newVal = randVal + locVal
+
+                scheduler.write(trans, item, newVal)
+                
+                sleep_exponential(lambda)
+            }
+            
+            // Commit attempt
+            status = scheduler.try_commit(trans)
+            attempts += (status == ABORT ? 1 : 0)
+            
+        } while (status != COMMIT)
+
+        timeTaken = get_timestamp() - start_time
+        
+        record_metrics(timeTaken, attempts)
+    }
+}
+
+// Main Thread
+function main() {
+    (n, m, numTrans, consVal, numItersMax, lambda) = get_input()
+
+    initialize_database(m)
+
+    scheduler = new FOCC_CTA()
+    
+    // Create worker threads
+    threads = []
+    for i in 0 to n-1 {
+        threads.add(Thread(transaction_processor, i))
+    }
+    
+    // Wait for completion
+    for i in 0 to n-1 {
+        threads[i].join()
+    }
+
+    compute_statistics()
+}

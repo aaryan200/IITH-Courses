@@ -1,0 +1,291 @@
+/////////////////////////////////////////////////////////////////////
+// KMVTO Pseudocode 
+/////////////////////////////////////////////////////////////////////
+
+// --- Data Structures ---
+
+// Transaction structure holds per-transaction data.
+class Transaction:
+    id = 0
+    read_set = Set()             // Set of item indices read by the transaction.
+    write_set = Set()            // Set of item indices written by the transaction.
+    write_vals = Map()           // Map: item index -> new value (for writes).
+    read_versions = Map()        // Map: item index -> version id that was read.
+    aborted = false              // Flag indicating if the transaction has been aborted.
+
+    constructor(id):
+        this.id = id
+        this.aborted = false
+
+// Version structure represents a version of an item.
+class Version:
+    val = 0
+    readList = Set()             // Set of transaction IDs that have read this version.
+
+    constructor(val):
+        this.val = val
+
+// Item structure maintains a history of versions and a lock for concurrency.
+class Item:
+    versions = Map()             // Sorted map: version id -> Version object.
+    lock = Mutex()
+
+    constructor():
+        // Initialize with version 0 having value 0.
+        versions[0] = new Version(0)
+
+    method lock():
+        lock.lock()
+
+    method unlock():
+        lock.unlock()
+
+// --- KMVTO Scheduler Class ---
+class KMVTO:
+    atomic_trans_id = 1          // Atomic counter for generating transaction IDs.
+    activeTrans = Set()          // Set of active transaction IDs.
+    activeTrans_mtx = Mutex()    // Mutex to protect the activeTrans set.
+
+    // Cleanup routine: remove obsolete read-list entries from versions.
+    method cleanup(items_set, trans):
+        // Assumes locks for all items in items_set are already held.
+        activeTrans_mtx.lock()
+        activeTrans.erase(trans.id)
+        if activeTrans is empty:
+            minActiveTransId = -1
+        else:
+            minActiveTransId = minimum(activeTrans)
+        activeTrans_mtx.unlock()
+        
+        if minActiveTransId == -1:
+            return   // No active transactions; nothing to clean.
+
+        for each item_idx in items_set:
+            // For each version of the item, remove stale read entries.
+            for each (versionId, vers) in db[item_idx].versions:
+                remove_list = empty list
+                for each t in vers.readList (in sorted order):
+                    if t < minActiveTransId:
+                        remove_list.append(t)
+                    else:
+                        break   // Read list is sorted.
+                for each t in remove_list:
+                    vers.readList.erase(t)
+
+    // Begin a new transaction.
+    method begin_trans():
+        id = atomic_trans_id.fetch_and_add(1)
+        trans = new Transaction(id)
+        activeTrans_mtx.lock()
+        activeTrans.insert(id)
+        activeTrans_mtx.unlock()
+        return trans
+
+    // Read operation for transaction 'trans' on item at index 'item_idx'.
+    method read(trans, item_idx, out localVal):
+        // If the transaction is already aborted, return garbage.
+        if trans.aborted:
+            localVal = -1
+            return
+
+        db[item_idx].lock()
+
+        // Find the largest version id that is <= trans.id.
+        v = -1
+        for each (versionId, _) in db[item_idx].versions in ascending order:
+            if versionId <= trans.id:
+                v = versionId
+            else:
+                break
+
+        // If no valid version exists, abort transaction.
+        if v == -1:
+            db[item_idx].unlock()
+            trans.aborted = true
+            localVal = -1
+            return
+
+        // If the item is already in the transaction's write set, return that value.
+        if item_idx is in trans.write_set:
+            db[item_idx].unlock()
+            localVal = trans.write_vals[item_idx]
+            trans.read_set.add(item_idx)
+            return
+
+        // Read the value from version 'v' and record the read.
+        localVal = db[item_idx].versions[v].val
+        db[item_idx].versions[v].readList.insert(trans.id)
+        db[item_idx].unlock()
+
+        trans.read_set.add(item_idx)
+        trans.read_versions[item_idx] = v
+
+    // Write operation: record that transaction 'trans' writes 'newVal' to item 'item_idx'.
+    method write(trans, item_idx, newVal):
+        if trans.aborted:
+            return
+        trans.write_set.add(item_idx)
+        trans.write_vals[item_idx] = newVal
+
+    // Try to commit the transaction.
+    method tryCommit(trans):
+        // If already aborted, clean up and return ABORT.
+        if trans.aborted:
+            for each item_idx in trans.read_set:
+                db[item_idx].lock()
+
+            cleanup(trans.read_set, trans)
+
+            // Remove trans.id from each version's readList.
+            for each (item_idx, v) in trans.read_versions:
+                if v exists in db[item_idx].versions:
+                    db[item_idx].versions[v].readList.erase(trans.id)
+
+            for each item_idx in trans.read_set:
+                db[item_idx].unlock()
+
+            return ABORT
+
+        // Form union of all accessed items.
+        readWriteUnion = union(trans.read_set, trans.write_set)
+
+        // Lock all items in the union.
+        for each item_idx in readWriteUnion:
+            db[item_idx].lock()
+
+        abort_flag = false
+
+        // Validation: For each item in the write set, check version conflicts.
+        for each item_idx in trans.write_set:
+            // Get the smallest version id currently stored.
+            minVersionId = first key in db[item_idx].versions
+            if trans.id < minVersionId:
+                abort_flag = true
+                break
+
+            for each (versionId, vers) in db[item_idx].versions:
+                for each t in vers.readList:
+                    // If an earlier version was read by a later transaction, conflict occurs.
+                    if (versionId < trans.id) and (trans.id < t):
+                        abort_flag = true
+                        break
+                if abort_flag:
+                    break
+            if abort_flag:
+                break
+
+        if abort_flag:
+            cleanup(readWriteUnion, trans)
+
+            // Remove trans.id from readLists of versions read.
+            for each (item_idx, v) in trans.read_versions:
+                if v exists in db[item_idx].versions:
+                    db[item_idx].versions[v].readList.erase(trans.id)
+
+            for each item_idx in readWriteUnion:
+                db[item_idx].unlock()
+
+            return ABORT
+
+        // Write phase: For each item written, ensure the version limit is maintained.
+        for each (idx, val) in trans.write_vals:
+            numVersions = size(db[idx].versions)
+            // If number of versions equals k, remove the smallest (oldest) version.
+            if numVersions == k:
+                it = first entry in db[idx].versions
+
+                remove entry it from db[idx].versions
+                
+            // Create new version with key trans.id.
+            db[idx].versions[trans.id] = new Version(val)
+
+        // Run cleanup on the accessed items.
+        cleanup(readWriteUnion, trans)
+
+        // Unlock all items.
+        for each item_idx in readWriteUnion:
+            db[item_idx].unlock()
+
+        return COMMIT
+
+/////////////////////////////////////////////////////////////////////
+// Transaction Processor Thread Function
+/////////////////////////////////////////////////////////////////////
+
+function transaction_processor(thread_id):
+    // Calculate the number of transactions for this thread.
+    numTrans = determine_transactions_for_thread(thread_id, totalTrans, n)
+
+    for curTrans from 1 to numTrans:
+        abort_count = 0
+        start_time = get_timestamp()
+
+        do:
+            // Begin a new transaction.
+            trans = scheduler.begin_transaction()
+
+            // Initialize random generators using thread_id and current time.
+            initialize_random_generators(thread_id)
+
+            // Perform a series of operations in the transaction.
+            for i from 1 to numIters:
+                // Randomly select an item index and a value.
+                item_index = random_integer(0, m - 1)
+                randVal = random_integer(0, consVal - 1)
+
+                // Read the current value.
+                scheduler.read(trans, item_index, localVal)
+                log("Thread", thread_id, "Transaction", trans.id, "reads item", item_index, "value", localVal)
+
+                // Update the value.
+                newVal = localVal + randVal
+                scheduler.write(trans, item_index, newVal)
+                log("Thread", thread_id, "Transaction", trans.id, "writes item", item_index, "value", newVal)
+
+                // Sleep for an exponential random duration.
+                sleep_exponential(lambda)
+
+            // Attempt to commit the transaction.
+            status = scheduler.try_commit(trans)
+            log("Thread", thread_id, "Transaction", trans.id, "commit attempt result", status)
+
+            // Clean up transaction.
+            delete trans
+
+            if status == ABORT:
+                abort_count = abort_count + 1
+
+        while status != COMMIT
+
+        end_time = get_timestamp()
+        commit_delay = end_time - start_time
+
+        // Record metrics (abort count and commit delay) for the thread.
+        record_metrics(thread_id, abort_count, commit_delay)
+
+/////////////////////////////////////////////////////////////////////
+// Main Function
+/////////////////////////////////////////////////////////////////////
+
+function main():
+    // Read input parameters: n, m, k, totalTrans, consVal, numIters, lambda.
+    (n, m, k, totalTrans, consVal, numIters, lambda) = read_input("KMVTO-input.txt")
+    lambda = lambda * 1.0e-3
+    open_log_file("KMVTO-log.txt")
+
+    // Initialize database with m items.
+    db = new Array of m Items
+    for i from 0 to m-1:
+        db[i] = new Item()
+
+    initialize_thread_metrics(n)
+    scheduler = new KMVTO()
+
+    // Create and start n threads.
+    for thread_id from 0 to n-1:
+        create_thread(transaction_processor, thread_id)
+
+    join_all_threads()
+    compute_statistics()
+
+    cleanup_resources()   // Delete scheduler, close log file, and free all items in db.

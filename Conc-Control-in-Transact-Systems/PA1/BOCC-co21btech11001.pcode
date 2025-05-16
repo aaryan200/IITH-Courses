@@ -1,0 +1,198 @@
+/////////////////////////////////////////////////////////////////////
+// BOCC Pseudocode 
+/////////////////////////////////////////////////////////////////////
+
+class Transaction {
+    id = 0
+    read_set = Set()
+    write_set = Set()
+    write_values = Map()
+    start_time = 0
+    end_time = 0
+
+    constructor(id) {
+        this.id = id
+        this.start_time = get_timestamp()
+    }
+}
+
+class Item {
+    val = 0
+    write_list = Set() // Set of (committed) transactions that have written to this item
+    lock = Mutex()
+    
+    method lock() {
+        lock.lock()
+    }
+
+    method unlock() {
+        lock.unlock()
+    }
+
+    method get_val() {
+        return val
+    }
+
+    method set_val(new_val) {
+        val = new_val
+    }
+}
+
+class BOCC {
+    atomic_trans_id = 1
+    active_trans_start_time = Set() // Set of active transactions with their start times
+    active_trans_start_time_lock = Mutex()
+
+    method begin_transaction() {
+        id = atomic_trans_id.fetch_and_add(1)
+        trans = new Transaction(id)
+
+        // Add the transaction to the set of active transactions
+        active_trans_start_time_lock.lock()
+
+        active_trans_start_time.add((trans.start_time, trans))
+
+        active_trans_start_time_lock.unlock()
+
+        return trans
+    }
+    
+    method read(trans, item, locVal) {
+        db[item].lock()
+        locVal = db[item].get_val()
+        db[item].unlock()
+
+        trans.read_set.add(item)
+    }
+    
+    method write(trans, item, value) {
+        trans.write_set.add(item)
+        trans.write_values[item] = value
+    }
+    
+    method try_commit(trans) {
+        accessed_items = sort(union(trans.read_set, trans.write_set))
+
+        // Phase 1: Lock all accessed items
+        for item in accessed_items {
+            db[item].lock()
+        }
+
+        // Phase 2: Validate
+        for item in trans.read_set {
+            for writer in db[item].write_list {
+                if writer.end_time >= trans.start_time {
+                    // Validation failed
+                    // Remove itself from the set of active transactions
+                    active_trans_start_time_lock.lock()
+
+                    active_trans_start_time.remove((trans.start_time, trans))
+
+                    active_trans_start_time_lock.unlock()
+
+                    for item in accessed_items {
+                        db[item].unlock()
+                    }
+
+                    return ABORT
+                }
+            }
+        }
+
+        // Phase 3: Apply writes
+        for item in trans.write_set {
+            db[item].set_val(trans.write_values[item])
+            db[item].write_list.add(trans)
+        }
+
+        trans.end_time = get_timestamp()
+
+        // Garbage collection
+        active_trans_start_time_lock.lock()
+
+        garbage_collect(accessed_items)
+
+        active_trans_start_time.remove((trans.start_time, trans))
+
+        active_trans_start_time_lock.unlock()
+
+        for item in accessed_items {
+            db[item].unlock()
+        }
+
+        return COMMIT
+    }
+
+    method garbage_collect(accessed_items) {
+        min_start_time = active_trans_start_time.min().first
+
+        // Remove the transactions whose endTime is less than the minimum startTime of the active transactions
+        for item in accessed_items {
+            for writer in db[item].write_list {
+                if writer.end_time < min_start_time {
+                    db[item].write_list.remove(writer)
+                }
+            }
+        }
+    }
+}
+
+// Transaction Processor Thread
+function transaction_processor(thread_id) {
+    for curTrans in 1 to numTrans {
+        attempts = 0
+        start_time = get_timestamp()
+        
+        do {
+            trans = scheduler.begin_transaction()
+            
+            // Execute operations
+            operation_count = get_random(numItersMax)
+            
+            for i in 1 to operation_count {
+                item = get_random(m)
+                randVal = get_random(consVal)
+                
+                // Read-modify-write
+                scheduler.read(trans, item, locVal)
+
+                newVal = randVal + locVal
+
+                scheduler.write(trans, item, newVal)
+                
+                sleep_exponential(lambda)
+            }
+            
+            // Commit attempt
+            status = scheduler.try_commit(trans)
+            attempts += (status == ABORT ? 1 : 0)
+            
+        } while (status != COMMIT)
+
+        timeTaken = get_timestamp() - start_time
+        
+        record_metrics(timeTaken, attempts)
+    }
+}
+
+// Main Thread
+function main() {
+    (n, m, numTrans, consVal, numItersMax, lambda) = get_input()
+
+    initialize_database(m)
+
+    scheduler = new BOCC()
+    
+    // Create worker threads
+    threads = []
+    for i in 0 to n-1 {
+        threads.add(Thread(transaction_processor, i))
+    }
+    
+    // Wait for completion
+    for i in 0 to n-1 {
+        threads[i].join()
+    }
+
+    compute_statistics()
+}

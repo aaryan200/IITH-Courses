@@ -1,0 +1,218 @@
+/////////////////////////////////////////////////////////////////////
+// BTO Pseudocode 
+/////////////////////////////////////////////////////////////////////
+
+class Transaction:
+    id = 0
+    read_set = Set()         // Items read by the transaction
+    write_set = Set()        // Items written by the transaction
+    write_values = Map()     // New values for the items in write_set
+    aborted = false          // Flag indicating if the transaction is aborted
+
+    constructor(id):
+        this.id = id
+        this.aborted = false
+
+class Item:
+    val = 0
+    readList = Set()         // Set of transaction IDs that have read this item
+    maxWriteScheduled = 0    // The largest transaction ID that has successfully written to this item
+    lock = Mutex()
+
+    method lock():
+        lock.lock()
+
+    method unlock():
+        lock.unlock()
+
+    method get_val():
+        return val
+
+    method set_val(new_val):
+        val = new_val
+
+class BTO:
+    atomic_trans_id = 1      // Atomic counter for transaction IDs
+
+    method begin_transaction():
+        id = atomic_trans_id.fetch_and_add(1)
+        trans = new Transaction(id)
+        return trans
+
+    method read(trans, item, locVal):
+        if trans.aborted:
+            locVal = -1
+            return
+
+        // Acquire the lock for the item
+        db[item].lock()
+
+        // Check if the transaction’s id is too old compared to scheduled writes
+        if trans.id < db[item].maxWriteScheduled:
+            trans.aborted = true
+            locVal = -1
+            db[item].unlock()
+            return
+
+        // If the transaction has already written to this item, use that value
+        if item in trans.write_set:
+            db[item].unlock()
+            locVal = trans.write_values[item]
+            trans.read_set.add(item)
+            return
+
+        // Otherwise, read the current value from the database
+        locVal = db[item].get_val()
+        // Record that this transaction has read the item
+        db[item].readList.add(trans.id)
+        db[item].unlock()
+        trans.read_set.add(item)
+
+    method write(trans, item, newVal):
+        if trans.aborted:
+            return
+        trans.write_set.add(item)
+        trans.write_values[item] = newVal
+
+    method try_commit(trans):
+        // If already aborted, remove its trace from items’ read lists and abort
+        if trans.aborted:
+            for each item in trans.read_set:
+                db[item].lock()
+
+            for each item in trans.read_set:
+                db[item].readList.remove(trans.id)
+
+            for each item in trans.read_set:
+                db[item].unlock()
+            return ABORT
+
+        // Create union of items accessed (both read and write)
+        accessed_items = union(trans.read_set, trans.write_set)
+        // Lock all accessed items
+        for each item in accessed_items:
+            db[item].lock()
+
+        // Validation: for each item in the write set, ensure that no later read or write has been scheduled
+        for each item in trans.write_set:
+            maxReadScheduled = maximum(db[item].readList)  // highest transaction id that has read the item
+            if trans.id < maxReadScheduled or trans.id < db[item].maxWriteScheduled:
+                // Abort: remove transaction from readList for all items it read
+                for each item in trans.read_set:
+                    db[item].readList.remove(trans.id)
+                // Unlock all items and return abort
+                for each item in accessed_items:
+                    db[item].unlock()
+                return ABORT
+
+        // Commit phase: apply writes to the database
+        for each item in trans.write_set:
+            db[item].set_val(trans.write_values[item])
+            db[item].maxWriteScheduled = trans.id
+
+        // Garbage Collection:
+        // For each item in the read set, remove all transaction ids lower than the current transaction id from the readList
+        for each item in trans.read_set:
+            for each tid in db[item].readList (in sorted order):
+                if tid < trans.id:
+                    db[item].readList.remove(tid)
+                else:
+                    break   // because the set is sorted
+
+        // Unlock all items in accessed_items
+        for each item in accessed_items:
+            db[item].unlock()
+
+        return COMMIT
+
+/////////////////////////////////////////////////////////////////////
+// Transaction Processor Thread Function
+/////////////////////////////////////////////////////////////////////
+
+function transaction_processor(thread_id):
+    // Calculate the number of transactions for this thread.
+    numTrans = determine_transactions_for_thread(thread_id, totalTrans, n)
+
+    for curTrans from 1 to numTrans:
+        abort_count = 0
+        start_time = get_timestamp()
+
+        do:
+            // Begin a new transaction.
+            trans = scheduler.begin_transaction()
+
+            // Initialize random generators using thread_id and current time.
+            initialize_random_generators(thread_id)
+
+            // Perform a series of operations in the transaction.
+            for i from 1 to numIters:
+                // Randomly select an item index and a value.
+                item_index = random_integer(0, m - 1)
+                randVal = random_integer(0, consVal - 1)
+
+                // Read the current value.
+                scheduler.read(trans, item_index, localVal)
+                log("Thread", thread_id, "Transaction", trans.id, "reads item", item_index, "value", localVal)
+
+                // Update the value.
+                newVal = localVal + randVal
+                scheduler.write(trans, item_index, newVal)
+                log("Thread", thread_id, "Transaction", trans.id, "writes item", item_index, "value", newVal)
+
+                // Sleep for an exponential random duration.
+                sleep_exponential(lambda)
+
+            // Attempt to commit the transaction.
+            status = scheduler.try_commit(trans)
+            log("Thread", thread_id, "Transaction", trans.id, "commit attempt result", status)
+
+            // Clean up transaction.
+            delete trans
+
+            if status == ABORT:
+                abort_count = abort_count + 1
+
+        while status != COMMIT
+
+        end_time = get_timestamp()
+        commit_delay = end_time - start_time
+
+        // Record metrics (abort count and commit delay) for the thread.
+        record_metrics(thread_id, abort_count, commit_delay)
+        
+/////////////////////////////////////////////////////////////////////
+// Main Function
+/////////////////////////////////////////////////////////////////////
+
+function main():
+    // Read input parameters: n, m, totalTrans, consVal, numIters, lambda
+    (n, m, totalTrans, consVal, numIters, lambda) = read_input("BTO-input.txt")
+    
+    // Adjust lambda (convert from milliseconds if necessary)
+    lambda = lambda * 1.0e-3
+
+    open_log_file("BTO-log.txt")
+
+    // Initialize the database with m items.
+    db = Array of m Items
+    for i from 0 to m-1:
+        db[i] = new Item()
+
+    // Initialize per-thread metrics (abort counts and commit delays)
+    initialize_metrics(n)
+
+    // Create the scheduler instance
+    scheduler = new BTO()
+
+    // Create and start n threads for transaction processing
+    for thread_id = 0 to n-1:
+        create_thread(transaction_processor, thread_id)
+
+    // Wait for all threads to complete
+    join_all_threads()
+
+    // Compute and display statistics (average commit delay and aborts)
+    compute_statistics()
+
+    // Cleanup resources: delete scheduler, close log file, free items in db
+    cleanup_resources()

@@ -1,0 +1,221 @@
+/////////////////////////////////////////////////////////////////////
+// MVTO Pseudocode 
+/////////////////////////////////////////////////////////////////////
+
+// Transaction class holds transaction-specific data.
+class Transaction:
+    id = 0
+    read_set = Set()          // Items read by the transaction
+    write_set = Set()         // Items written by the transaction
+    write_vals = Map()        // New values for items written
+    read_versions = Map()     // Map from item index to the version id that was read
+
+    constructor(id):
+        this.id = id
+
+// Version class represents a version of an item.
+class Version:
+    val = 0
+    readList = Set()          // Set of transaction IDs that have read this version
+
+    constructor(val):
+        this.val = val
+
+// Item class contains multiple versions and a lock for synchronization.
+class Item:
+    versions = Map()          // Map from version id to Version object (sorted by version id)
+    lock = Mutex()
+
+    constructor():
+        // Initialize with version 0 having value 0.
+        versions[0] = new Version(0)
+
+    method lock():
+        lock.lock()
+
+    method unlock():
+        lock.unlock()
+
+// MVTO scheduler implements multi-version timestamp ordering.
+class MVTO:
+    atomic_trans_id = 1       // Atomic counter for transaction IDs
+
+    method begin_transaction():
+        id = atomic_trans_id.fetch_and_add(1)
+        return new Transaction(id)
+
+    // Reads an item for the transaction.
+    method read(trans, item_index, out localVal):
+        // If the transaction has already written to the item, return that value.
+        if item_index in trans.write_set:
+            localVal = trans.write_vals[item_index]
+            return
+
+        // Acquire the lock for the item.
+        db[item_index].lock()
+
+        // Find the largest version id that is <= trans.id.
+        version_to_read = 0
+        for each (versionId, _) in db[item_index].versions in sorted order:
+            if versionId <= trans.id:
+                version_to_read = versionId
+            else:
+                break
+
+        // Read the value from the chosen version.
+        localVal = db[item_index].versions[version_to_read].val
+
+        // Record that this transaction has read this version.
+        db[item_index].versions[version_to_read].readList.add(trans.id)
+
+        // Release the lock.
+        db[item_index].unlock()
+
+        // Record the read access and version in the transaction.
+        trans.read_set.add(item_index)
+        trans.read_versions[item_index] = version_to_read
+
+    // Writes a new value for an item in the context of a transaction.
+    method write(trans, item_index, newVal):
+        trans.write_set.add(item_index)
+        trans.write_vals[item_index] = newVal
+
+    // Attempts to commit the transaction after performing validation.
+    method try_commit(trans):
+        // Compute the union of items accessed (read or written).
+        readWriteUnion = union(trans.read_set, trans.write_set)
+
+        // Lock all items in the union.
+        for each item_index in readWriteUnion:
+            db[item_index].lock()
+
+        abort_flag = false
+
+        // Validation phase: For each item the transaction wants to write,
+        // check all versions’ read lists.
+        for each item_index in trans.write_set:
+            for each (versionId, versionObj) in db[item_index].versions:
+                for each t in versionObj.readList:
+                    // If a version was created before trans and a later transaction (t) read it,
+                    // then trans is in conflict.
+                    if (versionId < trans.id) and (trans.id < t):
+                        abort_flag = true
+                        break
+                if abort_flag:
+                    break
+            if abort_flag:
+                break
+
+        if abort_flag:
+            // On abort, remove trans id from readList of all versions it read.
+            for each (item_index, versionId) in trans.read_versions:
+                db[item_index].versions[versionId].readList.remove(trans.id)
+
+            // Release locks for all accessed items.
+            for each item_index in readWriteUnion:
+                db[item_index].unlock()
+
+            return ABORT
+
+        // Commit phase: For each item written, create a new version with key trans.id.
+        for each (item_index, newVal) in trans.write_vals:
+            db[item_index].versions[trans.id] = new Version(newVal)
+
+        // Release locks for all accessed items.
+        for each item_index in readWriteUnion:
+            db[item_index].unlock()
+
+        return COMMIT
+
+/////////////////////////////////////////////////////////////////////
+// Transaction Processor Thread Function
+/////////////////////////////////////////////////////////////////////
+
+function transaction_processor(thread_id):
+    // Calculate the number of transactions for this thread.
+    numTrans = determine_transactions_for_thread(thread_id, totalTrans, n)
+
+    for curTrans from 1 to numTrans:
+        abort_count = 0
+        start_time = get_timestamp()
+
+        do:
+            // Begin a new transaction.
+            trans = scheduler.begin_transaction()
+
+            // Initialize random generators using thread_id and current time.
+            initialize_random_generators(thread_id)
+
+            // Perform a series of operations in the transaction.
+            for i from 1 to numIters:
+                // Randomly select an item index and a value.
+                item_index = random_integer(0, m - 1)
+                randVal = random_integer(0, consVal - 1)
+
+                // Read the current value.
+                scheduler.read(trans, item_index, localVal)
+                log("Thread", thread_id, "Transaction", trans.id, "reads item", item_index, "value", localVal)
+
+                // Update the value.
+                newVal = localVal + randVal
+                scheduler.write(trans, item_index, newVal)
+                log("Thread", thread_id, "Transaction", trans.id, "writes item", item_index, "value", newVal)
+
+                // Sleep for an exponential random duration.
+                sleep_exponential(lambda)
+
+            // Attempt to commit the transaction.
+            status = scheduler.try_commit(trans)
+            log("Thread", thread_id, "Transaction", trans.id, "commit attempt result", status)
+
+            // Clean up transaction.
+            delete trans
+
+            if status == ABORT:
+                abort_count = abort_count + 1
+
+        while status != COMMIT
+
+        end_time = get_timestamp()
+        commit_delay = end_time - start_time
+
+        // Record metrics (abort count and commit delay) for the thread.
+        record_metrics(thread_id, abort_count, commit_delay)
+
+/////////////////////////////////////////////////////////////////////
+// Main Function
+/////////////////////////////////////////////////////////////////////
+
+function main():
+    // Read input parameters: n, m, totalTrans, consVal, numIters, lambda.
+    (n, m, totalTrans, consVal, numIters, lambda) = read_input("MVTO-input.txt")
+
+    // Convert lambda from milliseconds.
+    lambda = lambda * 1.0e-3
+
+    // Open the log file.
+    open_log_file("MVTO-log.txt")
+
+    // Initialize the database with m items.
+    db = Array of m Items
+    for i from 0 to m-1:
+        db[i] = new Item()
+
+    // Initialize per-thread metrics (abort counts and commit delays).
+    initialize_thread_metrics(n)
+
+    // Create the MVTO scheduler.
+    scheduler = new MVTO()
+
+    // Create and start n threads for processing transactions.
+    for thread_id from 0 to n-1:
+        create_thread(transaction_processor, thread_id)
+
+    // Wait for all threads to finish.
+    join_all_threads()
+
+    // Compute and display overall statistics.
+    compute_statistics()
+
+    // Cleanup: delete scheduler, close log file, and free all items in the database.
+    cleanup_resources()
